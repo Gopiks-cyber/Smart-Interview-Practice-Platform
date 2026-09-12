@@ -583,20 +583,22 @@ def logout():
 
 with app.app_context():
     db.create_all()
+    dialect = db.engine.dialect.name
     # Lightweight development migration for databases created before the admin column existed.
     columns = {column["name"] for column in inspect(db.engine).get_columns("user")}
     if "is_admin" not in columns:
-        db.session.execute(db.text("ALTER TABLE `user` ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
+        if dialect == "postgresql":
+            db.session.execute(db.text('ALTER TABLE "user" ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0'))
+        else:
+            db.session.execute(db.text("ALTER TABLE `user` ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
         db.session.commit()
     session_columns = {column["name"] for column in inspect(db.engine).get_columns("interview_session")}
     if "ai_analysis_json" not in session_columns:
-        db.session.execute(db.text("ALTER TABLE `interview_session` ADD COLUMN ai_analysis_json TEXT"))
+        if dialect == "postgresql":
+            db.session.execute(db.text('ALTER TABLE "interview_session" ADD COLUMN ai_analysis_json TEXT'))
+        else:
+            db.session.execute(db.text("ALTER TABLE `interview_session` ADD COLUMN ai_analysis_json TEXT"))
         db.session.commit()
-    if not User.query.filter_by(is_admin=True).first():
-        first_user = User.query.order_by(User.id).first()
-        if first_user:
-            first_user.is_admin = True
-            db.session.commit()
     if Question.query.count() == 0:
         db.session.add_all([
             Question(
