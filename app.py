@@ -103,7 +103,7 @@ def admin_required(view):
     def wrapped_view(*args, **kwargs):
         if not current_user.is_authenticated:
             return login_manager.unauthorized()
-        if not current_user.is_admin:
+        if current_user.email != os.getenv("ADMIN_EMAIL"):
             flash("Administrator access is required for that page.", "warning")
             return redirect(url_for("dashboard"))
         return view(*args, **kwargs)
