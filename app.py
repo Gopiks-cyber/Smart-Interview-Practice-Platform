@@ -1,6 +1,8 @@
 import os
 import random
 import json
+import difflib
+import re
 from datetime import datetime
 from functools import wraps
 
@@ -26,6 +28,10 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv(
     "DATABASE_URL", "sqlite:///smart_interview.db"
 )
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "pool_recycle": 300,
+    "pool_pre_ping": True,
+}
 
 db = SQLAlchemy(app)
 login_manager = LoginManager(app)
@@ -179,7 +185,18 @@ Interview transcript:
                 max_output_tokens=1500,
             ),
         )
-        analysis = json.loads(response.text)
+        response_text = (response.text or "").strip()
+        if not response_text:
+            raise json.JSONDecodeError("Empty response", "", 0)
+        try:
+            analysis = json.loads(response_text)
+        except json.JSONDecodeError:
+            start = response_text.find("{")
+            end = response_text.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                analysis = json.loads(response_text[start:end + 1])
+            else:
+                raise
         if not isinstance(analysis.get("answers"), list) or len(analysis["answers"]) != len(answers):
             return None, "Gemini returned an incomplete evaluation."
         analysis["overall_score"] = max(0, min(100, int(analysis.get("overall_score", 0))))
@@ -199,6 +216,65 @@ Interview transcript:
         # Network/SSL/other unexpected errors - fallback to local evaluation
         app.logger.warning("Gemini question generation unavailable: %s", error_name)
         return None, "Gemini is temporarily unavailable. Check the Flask terminal for details."
+
+
+_STOP_WORDS = frozenset([
+    "what", "how", "why", "when", "where", "who", "which", "whom",
+    "explain", "describe", "define", "difference", "compare",
+    "tell", "discuss", "outline", "summarize", "list", "name",
+    "state", "mention", "give", "provide", "identify",
+    "about", "the", "a", "an", "is", "are", "was", "were", "be",
+    "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "may", "might", "can",
+    "in", "on", "at", "to", "for", "of", "with", "by", "from",
+    "and", "or", "but", "not", "if", "then", "than", "so",
+])
+
+
+def _normalize_text(text):
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s]", "", text)
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def is_duplicate_question(data, session):
+    new_text = _normalize_text(data["question_text"])
+    new_keywords = data.get("keywords", [])
+    if isinstance(new_keywords, str):
+        new_keywords = [kw.strip().lower() for kw in new_keywords.split(",") if kw.strip()]
+    else:
+        new_keywords = [str(kw).strip().lower() for kw in new_keywords if str(kw).strip()]
+    existing = Question.query.filter_by(
+        category=session.category, difficulty=session.difficulty
+    ).all()
+    used = db.session.query(Question).join(
+        InterviewAnswer, InterviewAnswer.question_id == Question.id
+    ).filter(InterviewAnswer.session_id == session.id).all()
+    all_user_used = db.session.query(Question).join(
+        InterviewAnswer, InterviewAnswer.question_id == Question.id
+    ).join(
+        InterviewSession, InterviewSession.id == InterviewAnswer.session_id
+    ).filter(
+        InterviewSession.user_id == session.user_id,
+        InterviewSession.id != session.id,
+    ).all()
+    seen = set()
+    for q in existing + used + all_user_used:
+        if q.id in seen:
+            continue
+        seen.add(q.id)
+        existing_text = _normalize_text(q.question_text)
+        similarity = difflib.SequenceMatcher(None, new_text, existing_text).ratio()
+        if similarity >= 0.85:
+            return True
+        if q.keywords:
+            existing_kw = set(kw.strip().lower() for kw in q.keywords.split(","))
+            if existing_kw:
+                overlap = len(set(new_keywords) & existing_kw) / len(existing_kw)
+                if overlap >= 0.8:
+                    return True
+    return False
 
 
 def generate_ai_question(session):
@@ -244,6 +320,9 @@ Previous conversation:
         )
         data = json.loads(response.text)
         if not data.get("question_text") or not data.get("expected_answer") or not data.get("keywords"):
+            return None
+        if is_duplicate_question(data, session):
+            app.logger.warning("Gemini generated question rejected as duplicate")
             return None
         return data
     except json.JSONDecodeError as error:
@@ -294,7 +373,10 @@ def add_next_interview_question(session):
         choices = query.all()
         # Fallback to any non-AI question if category/difficulty filter yields nothing
         if not choices:
-            choices = Question.query.filter_by(is_ai_generated=False).all()
+            choices = Question.query.filter_by(is_ai_generated=False)
+            if used_ids:
+                choices = choices.filter(~Question.id.in_(used_ids))
+            choices = choices.all()
         question = random.choice(choices) if choices else None
     if question is None:
         return False
@@ -457,11 +539,25 @@ def start_interview():
     if request.method == "POST":
         category = request.form.get("category", "")
         difficulty = request.form.get("difficulty", "")
-        available = Question.query.filter_by(category=category, difficulty=difficulty).all()
+        previously_used_ids = [qid for qid, in db.session.query(InterviewAnswer.question_id).join(
+            InterviewSession, InterviewSession.id == InterviewAnswer.session_id
+        ).filter(InterviewSession.user_id == current_user.id).all()]
+        available = Question.query.filter_by(category=category, difficulty=difficulty)
+        if previously_used_ids:
+            available = available.filter(~Question.id.in_(previously_used_ids))
+        available = available.all()
         if not available:
-            flash("No questions are available for that category and difficulty. Add some questions first.", "warning")
+            available = Question.query.filter_by(category=category)
+            if previously_used_ids:
+                available = available.filter(~Question.id.in_(previously_used_ids))
+            available = available.all()
+        if not available:
+            available = Question.query.filter_by(category=category, difficulty=difficulty).all()
+        if not available:
+            available = Question.query.all()
+        if not available:
+            flash("No questions are available. Add some questions first.", "warning")
             return redirect(url_for("start_interview"))
-        # Start with one initial question, then add follow-ups during the interview
         initial_question = random.choice(available)
         session = InterviewSession(
             user_id=current_user.id,
