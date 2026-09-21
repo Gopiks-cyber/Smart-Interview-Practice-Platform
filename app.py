@@ -39,6 +39,11 @@ login_manager.login_view = "login"
 login_manager.login_message = "Please log in to continue."
 
 
+@app.context_processor
+def inject_admin_email():
+    return dict(ADMIN_EMAIL=os.getenv("ADMIN_EMAIL"))
+
+
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False)

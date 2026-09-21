@@ -23,7 +23,7 @@
           <a class="nav-link" href="{{ url_for('questions') }}">Question Bank</a>
           <a class="nav-link" href="{{ url_for('start_interview') }}">Practice</a>
           <a class="nav-link" href="{{ url_for('reports') }}">Reports</a>
-          {% if current_user.is_admin %}<a class="nav-link" href="{{ url_for('admin_dashboard') }}">Admin</a>{% endif %}
+          {% if current_user.email == ADMIN_EMAIL %}<a class="nav-link" href="{{ url_for('admin_dashboard') }}">Admin</a>{% endif %}
           <a class="nav-link nav-profile" href="{{ url_for('logout') }}"><span>{{ current_user.name[0]|upper }}</span> Logout</a>
         {% else %}
           <a class="nav-link" href="{{ url_for('login') }}">Login</a>
